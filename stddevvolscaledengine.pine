@@ -1,0 +1,618 @@
+// This Pine Script™ code is subject to the terms of the Mozilla Public License 2.0 at https://mozilla.org/MPL/2.0/
+// © fadizeidan (Refactored with Symmetric/Asymmetric Skew 7-Tier Grid, Proximity Filter, Vol-Scaled Reclaim Engine, CLV Filter & Pre-Trade HUD)
+
+//@version=6
+indicator('Standard Deviation + Vol-Scaled Reclaim Engine', overlay = true, max_lines_count = 500, max_labels_count = 500, max_bars_back = 5000)
+
+// =============================================================================
+// 1. ENUMS & UDTs
+// =============================================================================
+enum GridMode
+    asymExc = 'Asymmetric (Open-to-Excursion Semi-RMS)'
+    asymRet = 'Asymmetric (Signed Return Semi-Dev)'
+    sym     = 'Symmetric (Close/Open StdDev)'
+
+type Settings
+    GridMode    gridMode
+    string      htf
+    bool        mirror
+    int         max
+    int         lookback
+    bool        useProximity
+    int         proxCount
+    string      override1
+    float       overridevalue1
+    string      override2
+    float       overridevalue2
+    string      override3
+    float       overridevalue3
+
+type EntrySettings
+    bool        enableEntries
+    string      volMode
+    string      ivSymbol
+    float       maxIvCutoff
+    float       minLevelAbs
+    float       minBreachMult
+    int         maxReclaimBars
+    bool        useClvFilter
+    float       clvMinLong
+    float       slBufferMult
+    float       rrTarget
+    bool        useTrendGate
+    int         erLength
+    float       erMaxThreshold
+    float       bypassErAtSig
+    int         levelCooldown
+    bool        useSessionFilter
+    string      rthSession
+    bool        showRiskLines
+
+type FibLevels
+    int         padding
+    bool        useLog
+    bool        show_level
+    bool        show_price
+    string      label_size
+
+    bool        fib1
+    float       fib1_level
+    color       fib1_color
+    string      fib1_style
+    int         fib1_size
+
+    bool        fib2
+    float       fib2_level
+    color       fib2_color
+    string      fib2_style
+    int         fib2_size
+
+    bool        fib3
+    float       fib3_level
+    color       fib3_color
+    string      fib3_style
+    int         fib3_size
+
+    bool        fib4
+    float       fib4_level
+    color       fib4_color
+    string      fib4_style
+    int         fib4_size
+
+    bool        fib5
+    float       fib5_level
+    color       fib5_color
+    string      fib5_style
+    int         fib5_size
+
+    bool        fib6
+    float       fib6_level
+    color       fib6_color
+    string      fib6_style
+    int         fib6_size
+
+    bool        fib7
+    float       fib7_level
+    color       fib7_color
+    string      fib7_style
+    int         fib7_size
+
+type fib
+    float       level
+    float       price
+    color       color
+    string      style
+    int         size
+    line        ln
+    label       lbl
+
+type Daily
+    array<fib>  fibs
+    float       price
+    float       sigUp
+    float       sigDn
+    int         time
+    int         time_last
+
+// =============================================================================
+// 2. INPUTS
+// =============================================================================
+settings_general  = 'General, Skew Mode & Proximity ━━━━━━━━━━━━━━━━'
+settings_entry    = 'Vol-Scaled Reclaim Entry Engine ━━━━━━━━━━━━━━━'
+settings_hud      = 'Pre-Trade HUD (Oceanic Light Theme) ━━━━━━━━━━━'
+settings_fibs     = 'Core StdDev Fib Tiers ━━━━━━━━━━━━━━━━━━━━━━━━━'
+settings_override = 'Volatility Overrides ━━━━━━━━━━━━━━━━━━━━━━━━━━'
+
+var Settings      settings  = Settings.new()
+var EntrySettings entryCfg  = EntrySettings.new()
+var FibLevels     fiblevels = FibLevels.new()
+
+// General, Skew Mode & Proximity Inputs
+GridMode _gridMode    = input.enum(GridMode.asymExc, 'Volatility Grid Mode', group = settings_general)
+settings.gridMode    := _gridMode
+settings.htf         := input.timeframe('D', 'Higher Timeframe', group = settings_general)
+settings.max         := input.int(1, 'Show levels for last X sessions', group = settings_general, minval = 1, maxval = 20)
+int _lookback         = input.int(126, 'Lookback periods (126 = 6M, 252 = 1Y)', group = settings_general, minval = 10, maxval = 5000)
+settings.lookback    := _lookback
+settings.mirror      := input.bool(true, 'Mirror levels on both sides', group = settings_general)
+bool _useLog          = input.bool(true, 'Use true log-normal scaling', group = settings_general)
+fiblevels.useLog     := _useLog
+bool _useProximity    = input.bool(true, 'Declutter: Proximity Filter', group = settings_general, inline = 'prox')
+settings.useProximity := _useProximity
+settings.proxCount   := input.int(2, 'Levels above/below price', minval = 1, maxval = 7, group = settings_general, inline = 'prox', active = _useProximity)
+
+// Vol-Scaled Entry, CLV Quality & Trend Gate Inputs
+entryCfg.enableEntries    := input.bool(true, 'Enable Breach & Reclaim Signals', group = settings_entry)
+entryCfg.volMode          := input.string('Implied Vol (VOLI/VXN)', 'Volatility Scaler', options = ['Implied Vol (VOLI/VXN)', 'Chart ATR (14)'], group = settings_entry)
+entryCfg.ivSymbol         := input.symbol('NASDAQ:VOLI', 'IV Benchmark Ticker', group = settings_entry, inline = 'iv')
+entryCfg.maxIvCutoff      := input.float(32.0, 'Pause fades if IV >', minval = 10.0, maxval = 100.0, step = 1.0, group = settings_entry, inline = 'iv')
+entryCfg.minLevelAbs      := input.float(0.618, 'Min |σ| tier to trade', options = [0.382, 0.618, 1.272, 1.618], group = settings_entry)
+entryCfg.minBreachMult    := input.float(0.25, 'Min breach (× 1m Vol Unit)', minval = 0.05, maxval = 2.0, step = 0.05, group = settings_entry)
+entryCfg.maxReclaimBars   := input.int(3, 'Max bars to reclaim inside level', minval = 1, maxval = 10, group = settings_entry)
+bool  _useClvFilter        = input.bool(false, 'Enable Reclaim-Bar Quality Filter (CLV)', group = settings_entry, inline = 'clv')
+entryCfg.useClvFilter     := _useClvFilter
+entryCfg.clvMinLong       := input.float(0.60, 'Min Long CLV (Short <= 1-x)', minval = 0.50, maxval = 0.90, step = 0.05, group = settings_entry, inline = 'clv', active = _useClvFilter)
+entryCfg.slBufferMult     := input.float(0.35, 'SL buffer beyond sweep (× 1m Vol Unit)', minval = 0.05, maxval = 2.0, step = 0.05, group = settings_entry)
+entryCfg.rrTarget         := input.float(1.2, 'Target R:R multiple', minval = 0.5, maxval = 5.0, step = 0.1, group = settings_entry)
+entryCfg.useTrendGate     := input.bool(true, 'Enable Trend-Day Efficiency Gate', group = settings_entry)
+entryCfg.erLength         := input.int(25, 'Efficiency Ratio lookback (bars)', minval = 5, maxval = 100, group = settings_entry)
+entryCfg.erMaxThreshold   := input.float(0.42, 'Block counter-trend fades if |ER| >', minval = 0.2, maxval = 0.9, step = 0.02, group = settings_entry)
+entryCfg.bypassErAtSig    := input.float(2.618, 'Allow tail fades regardless of ER at |σ| >=', options = [1.618, 2.618, 3.618], group = settings_entry)
+entryCfg.levelCooldown    := input.int(20, 'Cooldown bars per level (anti-chop)', minval = 0, maxval = 120, group = settings_entry)
+entryCfg.useSessionFilter := input.bool(true, 'Restrict signals to NY RTH window', group = settings_entry, inline = 'sess')
+entryCfg.rthSession       := input.session('0935-1545', '', group = settings_entry, inline = 'sess')
+entryCfg.showRiskLines    := input.bool(true, 'Plot active SL / TP risk levels', group = settings_entry)
+
+// Pre-Trade HUD Inputs
+bool   _showHud = input.bool(true, 'Show Compact 4-Row Pre-Trade HUD', group = settings_hud)
+string _hudPos  = input.string(position.top_right, 'HUD Position', options = [position.top_right, position.bottom_right, position.top_left, position.bottom_left], group = settings_hud, active = _showHud)
+
+// Oceanic Light-Theme Hierarchy
+fiblevels.fib1       := input.bool(true, '', group = settings_fibs, inline = '1')
+fiblevels.fib1_level := input.float(0.0, '', group = settings_fibs, inline = '1')
+fiblevels.fib1_color := input.color(#D9383A, '', group = settings_fibs, inline = '1')
+fiblevels.fib1_style := input.string('⎯⎯⎯', '', options = ['⎯⎯⎯', '----', '····'], group = settings_fibs, inline = '1')
+fiblevels.fib1_size  := input.int(2, '', options = [1, 2, 3, 4], group = settings_fibs, inline = '1')
+
+fiblevels.fib2       := input.bool(true, '', group = settings_fibs, inline = '2')
+fiblevels.fib2_level := input.float(0.382, '', group = settings_fibs, inline = '2')
+fiblevels.fib2_color := input.color(color.new(#6C8A9E, 50), '', group = settings_fibs, inline = '2')
+fiblevels.fib2_style := input.string('····', '', options = ['⎯⎯⎯', '----', '····'], group = settings_fibs, inline = '2')
+fiblevels.fib2_size  := input.int(1, '', options = [1, 2, 3, 4], group = settings_fibs, inline = '2')
+
+fiblevels.fib3       := input.bool(true, '', group = settings_fibs, inline = '3')
+fiblevels.fib3_level := input.float(0.618, '', group = settings_fibs, inline = '3')
+fiblevels.fib3_color := input.color(color.new(#4A6B82, 25), '', group = settings_fibs, inline = '3')
+fiblevels.fib3_style := input.string('----', '', options = ['⎯⎯⎯', '----', '····'], group = settings_fibs, inline = '3')
+fiblevels.fib3_size  := input.int(1, '', options = [1, 2, 3, 4], group = settings_fibs, inline = '3')
+
+fiblevels.fib4       := input.bool(true, '', group = settings_fibs, inline = '4')
+fiblevels.fib4_level := input.float(1.272, '', group = settings_fibs, inline = '4')
+fiblevels.fib4_color := input.color(color.new(#2B5B84, 20), '', group = settings_fibs, inline = '4')
+fiblevels.fib4_style := input.string('----', '', options = ['⎯⎯⎯', '----', '····'], group = settings_fibs, inline = '4')
+fiblevels.fib4_size  := input.int(1, '', options = [1, 2, 3, 4], group = settings_fibs, inline = '4')
+
+fiblevels.fib5       := input.bool(true, '', group = settings_fibs, inline = '5')
+fiblevels.fib5_level := input.float(1.618, '', group = settings_fibs, inline = '5')
+fiblevels.fib5_color := input.color(#0B4F6C, '', group = settings_fibs, inline = '5')
+fiblevels.fib5_style := input.string('⎯⎯⎯', '', options = ['⎯⎯⎯', '----', '····'], group = settings_fibs, inline = '5')
+fiblevels.fib5_size  := input.int(2, '', options = [1, 2, 3, 4], group = settings_fibs, inline = '5')
+
+fiblevels.fib6       := input.bool(true, '', group = settings_fibs, inline = '6')
+fiblevels.fib6_level := input.float(2.618, '', group = settings_fibs, inline = '6')
+fiblevels.fib6_color := input.color(#012A4A, '', group = settings_fibs, inline = '6')
+fiblevels.fib6_style := input.string('⎯⎯⎯', '', options = ['⎯⎯⎯', '----', '····'], group = settings_fibs, inline = '6')
+fiblevels.fib6_size  := input.int(2, '', options = [1, 2, 3, 4], group = settings_fibs, inline = '6')
+
+fiblevels.fib7       := input.bool(true, '', group = settings_fibs, inline = '7')
+fiblevels.fib7_level := input.float(3.618, '', group = settings_fibs, inline = '7')
+fiblevels.fib7_color := input.color(#9E1B32, '', group = settings_fibs, inline = '7')
+fiblevels.fib7_style := input.string('⎯⎯⎯', '', options = ['⎯⎯⎯', '----', '····'], group = settings_fibs, inline = '7')
+fiblevels.fib7_size  := input.int(2, '', options = [1, 2, 3, 4], group = settings_fibs, inline = '7')
+
+fiblevels.padding    := input.int(3, 'Label right offset (bars)', group = settings_fibs)
+fiblevels.label_size := input.string(size.small, 'Label size', [size.tiny, size.small, size.normal, size.large], group = settings_fibs)
+fiblevels.show_level := input.bool(true, 'Show Fib ratio', group = settings_fibs, inline = 'lbl')
+fiblevels.show_price := input.bool(false, 'Show price (off = cleaner mobile)', group = settings_fibs, inline = 'lbl')
+
+settings.override1      := input.string('', 'Override Symbol', group = settings_override, inline = 'o1')
+settings.overridevalue1 := input.float(0, 'StDev (decimal)', group = settings_override, inline = 'o1')
+settings.override2      := input.string('', 'Override Symbol', group = settings_override, inline = 'o2')
+settings.overridevalue2 := input.float(0, 'StDev (decimal)', group = settings_override, inline = 'o2')
+settings.override3      := input.string('', 'Override Symbol', group = settings_override, inline = 'o3')
+settings.overridevalue3 := input.float(0, 'StDev (decimal)', group = settings_override, inline = 'o3')
+
+// =============================================================================
+// 3. STANDARD DEVIATION GRID METHODS (SYMMETRIC & ASYMMETRIC SKEW)
+// =============================================================================
+color color_transparent = #00000000
+var array<Daily> daily  = array.new<Daily>()
+
+lineStyle(string style) =>
+    switch style
+        '----' => line.style_dashed
+        '····' => line.style_dotted
+        => line.style_solid
+
+method swap(array<fib> this, int i, int j) =>
+    temp = this.get(i)
+    this.set(i, this.get(j))
+    this.set(j, temp)
+
+method sort(array<fib> this) =>
+    sz = this.size()
+    if sz > 1
+        for i = 0 to sz - 2
+            for j = 0 to sz - 2 - i
+                if this.get(j).level > this.get(j + 1).level
+                    this.swap(j, j + 1)
+
+calcTargetPrice(float anchor, float sigmaPct, float mult) =>
+    fiblevels.useLog ? anchor * math.exp(sigmaPct * mult) : anchor * (1.0 + sigmaPct * mult)
+
+getFibLevel(float level, float _price, color _color, string _style, int _size) =>
+    fib f   = fib.new()
+    f.level := level
+    f.color := _color
+    f.price := _price
+    f.style := _style
+    f.size  := _size
+    f.ln    := line.new(na, _price, na, _price, color = _color, style = lineStyle(f.style), xloc = xloc.bar_time, width = f.size)
+    f.lbl   := label.new(na, f.price, '', style = label.style_label_left, textcolor = _color, color = color_transparent, size = fiblevels.label_size, xloc = xloc.bar_time)
+    f
+
+method addTier(Daily this, bool enabled, float lvl, float anchor, float sigUp, float sigDn, color col, string sty, int sz) =>
+    if enabled
+        float upSigma = lvl >= 0.0 ? sigUp : sigDn
+        this.fibs.unshift(getFibLevel(lvl, calcTargetPrice(anchor, upSigma, lvl), col, sty, sz))
+        if settings.mirror and lvl != 0.0
+            float dnSigma = (-lvl) >= 0.0 ? sigUp : sigDn
+            this.fibs.unshift(getFibLevel(-lvl, calcTargetPrice(anchor, dnSigma, -lvl), col, sty, sz))
+
+method calcFibs(Daily this, float anchor, float sigUp, float sigDn) =>
+    if this.fibs.size() == 0
+        this.addTier(fiblevels.fib1, fiblevels.fib1_level, anchor, sigUp, sigDn, fiblevels.fib1_color, fiblevels.fib1_style, fiblevels.fib1_size)
+        this.addTier(fiblevels.fib2, fiblevels.fib2_level, anchor, sigUp, sigDn, fiblevels.fib2_color, fiblevels.fib2_style, fiblevels.fib2_size)
+        this.addTier(fiblevels.fib3, fiblevels.fib3_level, anchor, sigUp, sigDn, fiblevels.fib3_color, fiblevels.fib3_style, fiblevels.fib3_size)
+        this.addTier(fiblevels.fib4, fiblevels.fib4_level, anchor, sigUp, sigDn, fiblevels.fib4_color, fiblevels.fib4_style, fiblevels.fib4_size)
+        this.addTier(fiblevels.fib5, fiblevels.fib5_level, anchor, sigUp, sigDn, fiblevels.fib5_color, fiblevels.fib5_style, fiblevels.fib5_size)
+        this.addTier(fiblevels.fib6, fiblevels.fib6_level, anchor, sigUp, sigDn, fiblevels.fib6_color, fiblevels.fib6_style, fiblevels.fib6_size)
+        this.addTier(fiblevels.fib7, fiblevels.fib7_level, anchor, sigUp, sigDn, fiblevels.fib7_color, fiblevels.fib7_style, fiblevels.fib7_size)
+    this.fibs.sort()
+    this
+
+method drawFibs(Daily this, int idx) =>
+    int sz = this.fibs.size()
+    if sz > 0
+        int firstAbove = sz
+        for i = 0 to sz - 1
+            if this.fibs.get(i).price >= close
+                firstAbove := i
+                break
+
+        int minVisibleIdx = firstAbove - settings.proxCount
+        int maxVisibleIdx = firstAbove + settings.proxCount - 1
+
+        for i = 0 to sz - 1
+            fib f      = this.fibs.get(i)
+            int padded = this.time_last + (fiblevels.padding * (time - time[1]))
+
+            bool isAnchor  = f.level == 0.0
+            bool inBracket = not settings.useProximity or isAnchor or (i >= minVisibleIdx and i <= maxVisibleIdx)
+
+            string txt = ''
+            if fiblevels.show_level
+                txt := (f.level > 0.0 ? '+' : '') + str.tostring(f.level) + 'σ'
+            if fiblevels.show_price
+                txt := txt + (fiblevels.show_level ? ' (' : '') + str.format('{0,number,#,###.00}', f.price) + (fiblevels.show_level ? ')' : '')
+
+            f.ln.set_color(inBracket ? f.color : color_transparent)
+            f.lbl.set_textcolor(inBracket ? f.color : color_transparent)
+            f.lbl.set_xy(padded, f.price)
+
+            if idx == 0
+                f.ln.set_xy1(this.time, f.price)
+                f.ln.set_xy2(padded, f.price)
+                f.lbl.set_text(inBracket ? txt : '')
+            else
+                f.ln.set_x1(this.time)
+                f.ln.set_x2(this.time_last + (time - time[1]))
+                f.lbl.set_text('')
+    this
+
+// Non-repainting daily volatility estimator (Symmetric or Asymmetric Skew)
+getDailySigmaPair(GridMode mode, int lb, bool useLog) =>
+    string tkr = str.lower(syminfo.ticker)
+    float ovr = switch tkr
+        str.lower(settings.override1) => settings.overridevalue1
+        str.lower(settings.override2) => settings.overridevalue2
+        str.lower(settings.override3) => settings.overridevalue3
+        => 0.0
+
+    bool validBar = open > 0.0 and high > 0.0 and low > 0.0 and close > 0.0
+    float r = validBar ? (useLog ? math.log(close / open) : (close - open) / open) : 0.0
+    float u = validBar ? math.max(0.0, useLog ? math.log(high / open) : (high - open) / open) : 0.0
+    float d = validBar ? math.max(0.0, useLog ? math.log(open / low)  : (open - low)  / open) : 0.0
+
+    float symStd = ta.stdev(r, lb)
+    float rmsUp  = math.sqrt(math.max(0.0, ta.sma(u * u, lb)))
+    float rmsDn  = math.sqrt(math.max(0.0, ta.sma(d * d, lb)))
+
+    float posSq  = r > 0.0 ? r * r : 0.0
+    float negSq  = r < 0.0 ? r * r : 0.0
+    float posCnt = r > 0.0 ? 1.0   : 0.0
+    float negCnt = r < 0.0 ? 1.0   : 0.0
+
+    float sumPosCnt = math.sum(posCnt, lb)
+    float sumNegCnt = math.sum(negCnt, lb)
+    float retUp     = sumPosCnt >= 5.0 ? math.sqrt(math.sum(posSq, lb) / sumPosCnt) : symStd
+    float retDn     = sumNegCnt >= 5.0 ? math.sqrt(math.sum(negSq, lb) / sumNegCnt) : symStd
+
+    float sUp = ovr > 0.0 ? ovr : mode == GridMode.asymExc ? rmsUp : mode == GridMode.asymRet ? retUp : symStd
+    float sDn = ovr > 0.0 ? ovr : mode == GridMode.asymExc ? rmsDn : mode == GridMode.asymRet ? retDn : symStd
+
+    int off = barstate.isrealtime ? 1 : 0
+    [sUp[off], sDn[off]]
+
+method delete(array<fib> this) =>
+    for f in this
+        f.ln.delete()
+        f.lbl.delete()
+
+method add(array<Daily> this, float price, int _time, float sigUp, float sigDn) =>
+    Daily d     = Daily.new()
+    d.price     := price
+    d.sigUp     := sigUp
+    d.sigDn     := sigDn
+    d.time      := _time
+    d.time_last := _time
+    d.fibs      := array.new<fib>()
+    d.calcFibs(price, sigUp, sigDn)
+    this.unshift(d)
+
+    if this.size() > settings.max
+        Daily temp = this.pop()
+        temp.fibs.delete()
+
+method update(array<Daily> this, int _time) =>
+    if this.size() > 0
+        Daily f = this.first()
+        f.time_last := _time
+
+// =============================================================================
+// 4. VOLATILITY SCALER, CLV FILTER, EFFICIENCY GATE & BREACH-RECLAIM ENGINE
+// =============================================================================
+[sigUp, sigDn] = request.security(
+    syminfo.tickerid,
+    settings.htf,
+    getDailySigmaPair(_gridMode, _lookback, _useLog),
+    barmerge.gaps_off,
+    barmerge.lookahead_off
+)
+
+float ivRaw    = request.security(entryCfg.ivSymbol, timeframe.period, close[1], barmerge.gaps_off, barmerge.lookahead_off, ignore_invalid_symbol = true)
+float chartAtr = ta.atr(14)
+
+// 1-minute RTH expected sigma in index points: P * (IV / 100) / sqrt(252 * 390)
+float ivSigma1m   = not na(ivRaw) and ivRaw > 0 ? close * (ivRaw / 100.0) / 313.4964 : chartAtr
+float activeVolPt = entryCfg.volMode == 'Implied Vol (VOLI/VXN)' ? ivSigma1m : chartAtr
+
+float dynBreachPts = activeVolPt * entryCfg.minBreachMult
+float dynBufferPts = activeVolPt * entryCfg.slBufferMult
+
+bool ivRegimeOk = entryCfg.volMode != 'Implied Vol (VOLI/VXN)' or na(ivRaw) or ivRaw <= entryCfg.maxIvCutoff
+
+// Reclaim-bar Close Location Value (CLV)
+float barRange   = high - low
+float barClv     = barRange > 0.0 ? (close - low) / barRange : 0.5
+bool  longClvOk  = not entryCfg.useClvFilter or barClv >= entryCfg.clvMinLong
+bool  shortClvOk = not entryCfg.useClvFilter or barClv <= (1.0 - entryCfg.clvMinLong)
+
+// Signed Kaufman Efficiency Ratio
+float netMove  = close - close[entryCfg.erLength]
+float pathSum  = math.sum(math.abs(close - close[1]), entryCfg.erLength)
+float signedER = pathSum > 0 ? netMove / pathSum : 0.0
+
+bool allowShortTrend = not entryCfg.useTrendGate or signedER < entryCfg.erMaxThreshold
+bool allowLongTrend  = not entryCfg.useTrendGate or signedER > -entryCfg.erMaxThreshold
+
+// State machine & anti-chop memory
+var int   armedDir        = 0
+var float armedLevelPrice = na
+var float armedLevelSigma = na
+var float sweepExtreme    = na
+var int   barsSinceBreach = 0
+var float lastTradedLevel = na
+var int   lastTradedBar   = na
+
+var line  activeSlLine    = na
+var line  activeTpLine    = na
+
+bool newDay   = bool(ta.change(time(settings.htf, 'America/New_York')))
+bool validSig = not na(sigUp) and not na(sigDn) and sigUp > 1e-6 and sigDn > 1e-6
+
+if newDay and not newDay[1] and validSig
+    daily.add(open, time, sigUp, sigDn)
+    armedDir        := 0
+    lastTradedLevel := na
+    lastTradedBar   := na
+
+daily.update(time)
+
+bool longSignal  = false
+bool shortSignal = false
+float sigPrice   = na
+float sigSl      = na
+float sigTp      = na
+float sigSigma   = na
+
+bool inSession = not entryCfg.useSessionFilter or not na(time(timeframe.period, entryCfg.rthSession, 'America/New_York'))
+
+if entryCfg.enableEntries and daily.size() > 0 and barstate.isconfirmed
+    Daily activeDay = daily.first()
+
+    // 1. Evaluate armed state
+    if armedDir == 1
+        barsSinceBreach += 1
+        sweepExtreme := math.min(sweepExtreme, low)
+        bool tierBypass = math.abs(armedLevelSigma) >= entryCfg.bypassErAtSig
+        if close > armedLevelPrice and inSession and ivRegimeOk and (allowLongTrend or tierBypass) and longClvOk
+            longSignal      := true
+            sigPrice        := close
+            sigSl           := sweepExtreme - dynBufferPts
+            sigTp           := sigPrice + (sigPrice - sigSl) * entryCfg.rrTarget
+            sigSigma        := armedLevelSigma
+            lastTradedLevel := armedLevelSigma
+            lastTradedBar   := bar_index
+            armedDir        := 0
+        else if barsSinceBreach > entryCfg.maxReclaimBars
+            armedDir := 0
+
+    else if armedDir == -1
+        barsSinceBreach += 1
+        sweepExtreme := math.max(sweepExtreme, high)
+        bool tierBypass = math.abs(armedLevelSigma) >= entryCfg.bypassErAtSig
+        if close < armedLevelPrice and inSession and ivRegimeOk and (allowShortTrend or tierBypass) and shortClvOk
+            shortSignal     := true
+            sigPrice        := close
+            sigSl           := sweepExtreme + dynBufferPts
+            sigTp           := sigPrice - (sigSl - sigPrice) * entryCfg.rrTarget
+            sigSigma        := armedLevelSigma
+            lastTradedLevel := armedLevelSigma
+            lastTradedBar   := bar_index
+            armedDir        := 0
+        else if barsSinceBreach > entryCfg.maxReclaimBars
+            armedDir := 0
+
+    // 2. Scan active levels for fresh vol-scaled breach
+    if armedDir == 0 and not longSignal and not shortSignal and inSession and ivRegimeOk
+        for f in activeDay.fibs
+            bool levelOnCooldown = not na(lastTradedLevel) and f.level == lastTradedLevel and (bar_index - lastTradedBar) < entryCfg.levelCooldown
+            if math.abs(f.level) >= entryCfg.minLevelAbs and not levelOnCooldown
+                // Support sweep check (Long fade)
+                if f.level < 0 and low <= (f.price - dynBreachPts) and high > f.price
+                    bool tierBypass = math.abs(f.level) >= entryCfg.bypassErAtSig
+                    if allowLongTrend or tierBypass
+                        if close > f.price
+                            if longClvOk
+                                longSignal      := true
+                                sigPrice        := close
+                                sigSl           := low - dynBufferPts
+                                sigTp           := sigPrice + (sigPrice - sigSl) * entryCfg.rrTarget
+                                sigSigma        := f.level
+                                lastTradedLevel := f.level
+                                lastTradedBar   := bar_index
+                        else
+                            armedDir        := 1
+                            armedLevelPrice := f.price
+                            armedLevelSigma := f.level
+                            sweepExtreme    := low
+                            barsSinceBreach := 0
+                    break
+
+                // Resistance sweep check (Short fade)
+                if f.level > 0 and high >= (f.price + dynBreachPts) and low < f.price
+                    bool tierBypass = math.abs(f.level) >= entryCfg.bypassErAtSig
+                    if allowShortTrend or tierBypass
+                        if close < f.price
+                            if shortClvOk
+                                shortSignal     := true
+                                sigPrice        := close
+                                sigSl           := high + dynBufferPts
+                                sigTp           := sigPrice - (sigSl - sigPrice) * entryCfg.rrTarget
+                                sigSigma        := f.level
+                                lastTradedLevel := f.level
+                                lastTradedBar   := bar_index
+                        else
+                            armedDir        := -1
+                            armedLevelPrice := f.price
+                            armedLevelSigma := f.level
+                            sweepExtreme    := high
+                            barsSinceBreach := 0
+                    break
+
+// =============================================================================
+// 5. SIGNAL PLOTTING, RISK LINES & ALERTS
+// =============================================================================
+plotshape(longSignal,  title = 'Reclaim Long',  style = shape.triangleup,   location = location.belowbar, color = #0B4F6C, size = size.small)
+plotshape(shortSignal, title = 'Reclaim Short', style = shape.triangledown, location = location.abovebar, color = #9E1B32, size = size.small)
+
+if (longSignal or shortSignal) and entryCfg.showRiskLines
+    activeSlLine.delete()
+    activeTpLine.delete()
+    activeSlLine := line.new(bar_index, sigSl, bar_index + 12, sigSl, color = #D9383A, style = line.style_dashed, width = 1)
+    activeTpLine := line.new(bar_index, sigTp, bar_index + 12, sigTp, color = #0B4F6C, style = line.style_dotted, width = 1)
+
+string skewAlertStr = validSig ? str.tostring(sigDn / sigUp, '#.##') + 'x' : 'na'
+
+if longSignal
+    alert('LONG Reclaim at ' + str.tostring(sigSigma) + 'σ | Skew: ' + skewAlertStr + ' | CLV: ' + str.tostring(barClv, '#.##') + ' | IV: ' + str.tostring(ivRaw, '#.#') + ' | ER: ' + str.tostring(signedER, '#.##') + ' | Entry: ' + str.tostring(sigPrice, '#.##') + ' | SL: ' + str.tostring(sigSl, '#.##') + ' | TP: ' + str.tostring(sigTp, '#.##'), alert.freq_once_per_bar_close)
+
+if shortSignal
+    alert('SHORT Reclaim at ' + str.tostring(sigSigma) + 'σ | Skew: ' + skewAlertStr + ' | CLV: ' + str.tostring(barClv, '#.##') + ' | IV: ' + str.tostring(ivRaw, '#.#') + ' | ER: ' + str.tostring(signedER, '#.##') + ' | Entry: ' + str.tostring(sigPrice, '#.##') + ' | SL: ' + str.tostring(sigSl, '#.##') + ' | TP: ' + str.tostring(sigTp, '#.##'), alert.freq_once_per_bar_close)
+
+if barstate.islast and daily.size() > 0
+    for [i, day] in daily
+        day.drawFibs(i)
+
+// =============================================================================
+// 6. COMPACT 4-ROW PRE-TRADE HUD (OCEANIC LIGHT THEME)
+// =============================================================================
+color HUD_BG     = color.new(#F4F7F9, 5)
+color HUD_BORDER = #C5D5E0
+color HUD_TEXT   = #012A4A
+color HUD_TEAL   = #0B4F6C
+color HUD_SLATE  = #4A6B82
+color HUD_MUTED  = #6C8A9E
+color HUD_CRIM   = #9E1B32
+
+var table hud = table.new(_hudPos, 3, 4, bgcolor = HUD_BG, border_color = HUD_BORDER, border_width = 1, frame_color = HUD_BORDER, frame_width = 1)
+
+if barstate.islast and _showHud
+    // Row 0: Grid Mode & Skew Regime
+    float  skewRatio = validSig ? (sigDn / sigUp) : na
+    bool   isSymMode = _gridMode == GridMode.sym
+    string skewVal   = not validSig ? 'na' : isSymMode ? str.tostring(sigUp * 100.0, '#.##') + '%' : str.tostring(skewRatio, '#.##') + 'x'
+    string skewBadge = not validSig ? 'WARMUP' : isSymMode ? 'SYMMETRIC' : skewRatio > 1.05 ? 'NEG SKEW' : skewRatio < 0.95 ? 'POS SKEW' : 'BALANCED'
+    color  skewCol   = not validSig ? HUD_MUTED : isSymMode ? HUD_SLATE : skewRatio > 1.05 ? HUD_CRIM : skewRatio < 0.95 ? HUD_TEAL : HUD_SLATE
+
+    table.cell(hud, 0, 0, 'Skew Regime', text_color = HUD_TEXT, text_size = size.small, text_halign = text.align_left)
+    table.cell(hud, 1, 0, skewVal, text_color = skewCol, text_size = size.small, text_halign = text.align_right)
+    table.cell(hud, 2, 0, skewBadge, text_color = color.white, bgcolor = skewCol, text_size = size.small, text_halign = text.align_center)
+
+    // Row 1: Kaufman ER Trend Gate
+    string erBadge = not entryCfg.useTrendGate ? 'OFF' : not allowShortTrend ? 'NO SHORT' : not allowLongTrend ? 'NO LONG' : 'BOTH OK'
+    color  erCol   = (not allowShortTrend or not allowLongTrend) ? HUD_CRIM : HUD_TEAL
+
+    table.cell(hud, 0, 1, 'Kaufman ER', text_color = HUD_TEXT, text_size = size.small, text_halign = text.align_left)
+    table.cell(hud, 1, 1, (signedER >= 0 ? '+' : '') + str.tostring(signedER, '#.##'), text_color = erCol, text_size = size.small, text_halign = text.align_right)
+    table.cell(hud, 2, 1, erBadge, text_color = color.white, bgcolor = erCol, text_size = size.small, text_halign = text.align_center)
+
+    // Row 2: IV / Volatility Regime
+    bool   useIv   = entryCfg.volMode == 'Implied Vol (VOLI/VXN)'
+    string ivLbl   = useIv ? 'IV (' + syminfo.ticker(entryCfg.ivSymbol) + ')' : 'ATR (14)'
+    string ivVal   = useIv ? (not na(ivRaw) ? str.tostring(ivRaw, '#.#') + '%' : 'na') : str.tostring(chartAtr, '#.##')
+    string ivBadge = not useIv ? 'ATR MODE' : ivRegimeOk ? 'FADE OK' : 'PAUSED'
+    color  ivCol   = ivRegimeOk ? HUD_TEAL : HUD_CRIM
+
+    table.cell(hud, 0, 2, ivLbl, text_color = HUD_TEXT, text_size = size.small, text_halign = text.align_left)
+    table.cell(hud, 1, 2, ivVal, text_color = ivCol, text_size = size.small, text_halign = text.align_right)
+    table.cell(hud, 2, 2, ivBadge, text_color = color.white, bgcolor = ivCol, text_size = size.small, text_halign = text.align_center)
+
+    // Row 3: Live Sigma Excursion from Daily Open Anchor
+    float liveSig = na
+    if daily.size() > 0
+        Daily dNow = daily.first()
+        if dNow.price > 0.0 and dNow.sigUp > 1e-8 and dNow.sigDn > 1e-8
+            float dist = fiblevels.useLog ? math.log(close / dNow.price) : ((close - dNow.price) / dNow.price)
+            liveSig := dist >= 0.0 ? (dist / dNow.sigUp) : (dist / dNow.sigDn)
+
+    string sigVal   = not na(liveSig) ? (liveSig >= 0 ? '+' : '') + str.tostring(liveSig, '#.##') + 'σ' : 'na'
+    bool   inZone   = not na(liveSig) and math.abs(liveSig) >= entryCfg.minLevelAbs
+    bool   inTail   = not na(liveSig) and math.abs(liveSig) >= entryCfg.bypassErAtSig
+    string sigBadge = na(liveSig) ? 'NA' : inTail ? 'TAIL ZONE' : inZone ? 'ACTIVE' : 'INNER'
+    color  sigCol   = inTail ? HUD_CRIM : inZone ? HUD_TEAL : HUD_MUTED
+
+    table.cell(hud, 0, 3, 'Live Tier', text_color = HUD_TEXT, text_size = size.small, text_halign = text.align_left)
+    table.cell(hud, 1, 3, sigVal, text_color = sigCol, text_size = size.small, text_halign = text.align_right)
+    table.cell(hud, 2, 3, sigBadge, text_color = color.white, bgcolor = sigCol, text_size = size.small, text_halign = text.align_center)
