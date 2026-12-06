@@ -2,7 +2,7 @@
 
 [![Pine Script v6](https://img.shields.io/badge/Pine%20Script-v6-0B4F6C.svg)](https://www.tradingview.com/pine-script-docs/)
 [![License: MPL 2.0](https://img.shields.io/badge/License-MPL%202.0-4A6B82.svg)](https://mozilla.org/MPL/2.0/)
-
+[![Repainting](https://img.shields.io/badge/Repainting-Zero%20Lookahead-012A4A.svg)](#5-data-integrity--non-repainting-guarantees)
 
 A non-repainting TradingView **Pine Script v6** statistical mean-reversion overlay engineered for equity index futures and perpetuals (e.g., `NQ`, `ES`, `US 100`).
 
@@ -40,44 +40,77 @@ This engine addresses all three directly in closed-form statistics—without vol
 At the start of each New York daily session (`America/New_York`), the engine evaluates historical daily dispersion over a rolling lookback of $N$ trading days (default `126` $\approx$ 6 months for regime responsiveness; `252` $\approx$ 1 year for structural stability). Three scale-consistent estimators are selectable:
 
 1. **Asymmetric Open-to-Excursion Semi-RMS *(Default — Reflection-Principle Calibrated)*:**
-   For each completed trading day $i \in \{1, \dots, N\}$, define the non-negative upside and downside log-excursions from the daily open:
-   $$u_i = \max\!\left(0,\; \ln\frac{H_i}{O_i}\right), \qquad d_i = \max\!\left(0,\; \ln\frac{O_i}{L_i}\right)$$
+   For each completed trading day $i \in \lbrace 1, \dots, N \rbrace$, define the non-negative upside and downside log-excursions from the daily open:
+
+   ```math
+   u_i = \max\left(0, \ln\frac{H_i}{O_i}\right), \qquad d_i = \max\left(0, \ln\frac{O_i}{L_i}\right)
+   ```
+
    Under the reflection principle for a zero-drift Brownian motion, $\max_{s \in [0,1]} W_s \stackrel{d}{=} \vert{}W_1\vert{}$, which yields $\mathbb{E}[u^2] = \mathbb{E}[d^2] = \sigma^2$. Consequently, the root-mean-square upside and downside excursion scales sit on the exact same unit scale as standard daily volatility while preserving directional skew:
-   $$\hat{\sigma}_+ = \sqrt{\frac{1}{N}\sum_{i=1}^{N} u_i^2}, \qquad \hat{\sigma}_- = \sqrt{\frac{1}{N}\sum_{i=1}^{N} d_i^2}$$
+
+   ```math
+   \hat{\sigma}_+ = \sqrt{\frac{1}{N}\sum_{i=1}^{N} u_i^2}, \qquad \hat{\sigma}_- = \sqrt{\frac{1}{N}\sum_{i=1}^{N} d_i^2}
+   ```
 
 2. **Asymmetric Signed Return Semi-Deviation:**
    Partitions open-to-close log returns $r_i = \ln(C_i / O_i)$ into positive ($N_+$) and negative ($N_-$) sessions:
-   $$\hat{\sigma}_+ = \sqrt{\frac{1}{N_+}\sum_{r_i > 0} r_i^2}, \qquad \hat{\sigma}_- = \sqrt{\frac{1}{N_-}\sum_{r_i < 0} r_i^2}$$
+
+   ```math
+   \hat{\sigma}_+ = \sqrt{\frac{1}{N_+}\sum_{r_i > 0} r_i^2}, \qquad \hat{\sigma}_- = \sqrt{\frac{1}{N_-}\sum_{r_i < 0} r_i^2}
+   ```
+
    If either side has fewer than 5 observations ($N_+ < 5$ or $N_- < 5$), the estimator falls back cleanly to symmetric `ta.stdev(r, N)`.
 
 3. **Symmetric (Close-to-Open StdDev):**
-   $$\hat{\sigma}_+ = \hat{\sigma}_- = \operatorname{StdDev}(r_{1:N})$$
+
+   ```math
+   \hat{\sigma}_+ = \hat{\sigma}_- = \operatorname{StdDev}(r_{1:N})
+   ```
 
 > *Note:* When **Use true log-normal scaling** is disabled, $\ln(X/O)$ is replaced by linear percentage returns $(X - O)/O$ consistently across all three estimators.
 
 ---
 
 ### B. Asymmetric Tier Projection & Skew Ratio
-Anchored to the bar-0 session open $O_0$, the 7-tier Golden Ratio grid $k \in \{0.0,\; 0.382,\; 0.618,\; 1.272,\; 1.618,\; 2.618,\; 3.618\}$ is projected in log-normal space:
-$$P_{\text{up}}(k) = O_0 \cdot \exp\!\left(k\,\hat{\sigma}_+\right), \qquad P_{\text{dn}}(k) = O_0 \cdot \exp\!\left(-k\,\hat{\sigma}_-\right)$$
+Anchored to the bar-0 session open $O_0$, the 7-tier Golden Ratio grid $k \in \lbrace 0.0, 0.382, 0.618, 1.272, 1.618, 2.618, 3.618 \rbrace$ is projected in log-normal space:
+
+```math
+P_{\text{up}}(k) = O_0 \cdot \exp\left(k \hat{\sigma}_+\right), \qquad P_{\text{dn}}(k) = O_0 \cdot \exp\left(-k \hat{\sigma}_-\right)
+```
 
 The realized **Skew Asymmetry Ratio** quantifies directional imbalance:
-$$\gamma_{\text{skew}} = \frac{\hat{\sigma}_-}{\hat{\sigma}_+}$$
+
+```math
+\gamma_{\text{skew}} = \frac{\hat{\sigma}_-}{\hat{\sigma}_+}
+```
+
 * $\gamma_{\text{skew}} > 1.05$ (**`NEG SKEW`**): Downside tiers expand; upside tiers compress.
 * $\gamma_{\text{skew}} < 0.95$ (**`POS SKEW`**): Upside tiers expand; downside tiers compress.
 * $0.95 \le \gamma_{\text{skew}} \le 1.05$ (**`BALANCED`**): Near-symmetric distribution.
 
 Live normalized excursion at bar close $C_t$:
-$$\sigma_{\text{live}, t} = \begin{cases} \dfrac{\ln(C_t / O_0)}{\hat{\sigma}_+}, & C_t \ge O_0 \\ \dfrac{\ln(C_t / O_0)}{\hat{\sigma}_-}, & C_t < O_0 \end{cases}$$
+
+```math
+\sigma_{\text{live}, t} = \begin{cases}
+\dfrac{\ln(C_t / O_0)}{\hat{\sigma}_+}, & C_t \ge O_0 \\[8pt]
+\dfrac{\ln(C_t / O_0)}{\hat{\sigma}_-}, & C_t < O_0
+\end{cases}
+```
 
 ---
 
 ### C. Intraday Volatility Scaler (1-Minute Expected $\sigma$)
 To make breach thresholds and stop-loss buffers regime-adaptive, annualized implied volatility (default `NASDAQ:VOLI`, lagged 1 bar via `close[1]` to prevent intrabar repainting) is converted into a **1-minute RTH expected move in index points** assuming $252$ trading days and $390$ RTH minutes per session ($\sqrt{252 \times 390} \approx 313.4964$):
-$$\sigma_{1m} = C_t \cdot \frac{\text{IV}_{t-1}}{100} \cdot \frac{1}{\sqrt{252 \times 390}} \approx C_t \cdot \frac{\text{IV}_{t-1}}{100 \times 313.4964}$$
+
+```math
+\sigma_{1m} = C_t \cdot \frac{\text{IV}_{t-1}}{100} \cdot \frac{1}{\sqrt{252 \times 390}} \approx C_t \cdot \frac{\text{IV}_{t-1}}{100 \times 313.4964}
+```
 
 If the IV ticker is unavailable or `Chart ATR (14)` is selected, the scaler falls back seamlessly to `ta.atr(14)`. All intraday execution distances scale linearly with this active volatility unit $V_t$:
-$$\Delta_{\text{breach}} = m_{\text{breach}} \cdot V_t \quad (\text{default } 0.25), \qquad \Delta_{\text{SL}} = m_{\text{SL}} \cdot V_t \quad (\text{default } 0.35)$$
+
+```math
+\Delta_{\text{breach}} = m_{\text{breach}} \cdot V_t \quad (\text{default } 0.25), \qquad \Delta_{\text{SL}} = m_{\text{SL}} \cdot V_t \quad (\text{default } 0.35)
+```
 
 ---
 
@@ -85,15 +118,28 @@ $$\Delta_{\text{breach}} = m_{\text{breach}} \cdot V_t \quad (\text{default } 0.
 
 1. **IV Regime Cutoff:**
    Pauses all counter-trend fade signals when $\text{IV}_{t-1} > \text{IV}_{\max}$ (default `32.0%`), avoiding panic liquidation regimes where mean-reversion fails.
+
 2. **Signed Kaufman Efficiency Ratio (Trend-Day Gate):**
    Measures net directional displacement relative to cumulative bar-to-bar path length over $L$ bars (default `25`):
-   $$\text{ER}_t = \frac{C_t - C_{t-L}}{\sum_{j=0}^{L-1} \vert{}C_{t-j} - C_{t-j-1}\vert{}} \in [-1, +1]$$
+
+   ```math
+   \text{ER}_t = \frac{C_t - C_{t-L}}{\sum_{j=0}^{L-1} |C_{t-j} - C_{t-j-1}|} \in [-1, +1]
+   ```
+
    * Blocks **Short** fades when $\text{ER}_t \ge +\theta_{\text{ER}}$ (default `+0.42`, persistent upward drift).
    * Blocks **Long** fades when $\text{ER}_t \le -\theta_{\text{ER}}$ (default `-0.42`, persistent downward drift).
    * **Tail-Tier Bypass:** At extreme statistical exhaustion ($\vert{}\sigma\vert{} \ge 2.618$ by default), the ER gate is bypassed so capitulation tails remain tradable.
+
 3. **Optional Close Location Value (CLV) Filter:**
    Evaluates intra-bar absorption quality on the reclaim candle itself without adding multi-bar lag:
-   $$\text{CLV}_t = \begin{cases} \dfrac{C_t - L_t}{H_t - L_t}, & H_t > L_t \\ 0.5, & H_t = L_t \end{cases} \in [0, 1]$$
+
+   ```math
+   \text{CLV}_t = \begin{cases}
+   \dfrac{C_t - L_t}{H_t - L_t}, & H_t > L_t \\[6pt]
+   0.5, & H_t = L_t
+   \end{cases} \in [0, 1]
+   ```
+
    When enabled, Long reclaims require $\text{CLV}_t \ge \theta_{\text{CLV}}$ (default `0.60`, closing in the upper 40% of bar range) and Short reclaims require $\text{CLV}_t \le 1 - \theta_{\text{CLV}}$ (`0.40`, closing in the lower 40%).
 
 ---
@@ -111,8 +157,14 @@ All state transitions execute strictly on confirmed bar closes (`barstate.isconf
    * **Immediate Reclaim:** If price closes back inside the tier on the sweep bar itself and passes the ER, IV, and CLV gates, the signal fires immediately.
    * **Armed State:** If price closes outside the tier, the engine arms for up to `maxReclaimBars` (default `3` bars), dynamically tracking the true `sweepExtreme` ($\min L$ for Longs, $\max H$ for Shorts). If price closes back inside before expiration, the signal fires; otherwise, the armed state expires and resets.
 4. **Risk Geometry Projection:**
-   $$\text{SL}_{\text{Long}} = \text{SweepLow} - \Delta_{\text{SL}}, \qquad \text{TP}_{\text{Long}} = \text{Entry} + R \cdot (\text{Entry} - \text{SL}_{\text{Long}})$$
-   $$\text{SL}_{\text{Short}} = \text{SweepHigh} + \Delta_{\text{SL}}, \qquad \text{TP}_{\text{Short}} = \text{Entry} - R \cdot (\text{SL}_{\text{Short}} - \text{Entry})$$
+
+   ```math
+   \text{SL}_{\text{Long}} = \text{SweepLow} - \Delta_{\text{SL}}, \qquad \text{TP}_{\text{Long}} = \text{Entry} + R \cdot (\text{Entry} - \text{SL}_{\text{Long}})
+   ```
+
+   ```math
+   \text{SL}_{\text{Short}} = \text{SweepHigh} + \Delta_{\text{SL}}, \qquad \text{TP}_{\text{Short}} = \text{Entry} - R \cdot (\text{SL}_{\text{Short}} - \text{Entry})
+   ```
 
 ---
 
@@ -140,7 +192,7 @@ Designed for **light-theme charts** using a high-contrast **Oceanic** palette an
 
 ## 5. Data Integrity & Non-Repainting Guarantees
 
-* **Zero HTF Lookahead:** Higher-timeframe volatility is fetched with explicit `barmerge.lookahead_off` and `barmerge.gaps_off`, paired with an explicit real-time shift (`[barstate.isrealtime ? 1 : 0]`) so historical backtests and live sessions lock identical $\hat{\sigma}_+, \hat{\sigma}_-$ values.
+* **Zero HTF Lookahead:** Higher-timeframe volatility is fetched with explicit `barmerge.lookahead_off` and `barmerge.gaps_off`, paired with an explicit real-time shift (`[barstate.isrealtime ? 1 : 0]`) so historical backtests and live sessions lock identical $\hat{\sigma}_+$ and $\hat{\sigma}_-$ values.
 * **Broker Feed Lock:** Uses `syminfo.tickerid` (including exchange/broker prefix) rather than bare `syminfo.ticker`, ensuring CFD and perpetual charts calculate variance from their exact underlying feed.
 * **Bar-0 Session Lock:** Grid anchors and tier prices are constructed once on `newDay and not newDay[1]` and never shift intrabar.
 * **Confirmed-Bar Execution:** Signals, state-machine transitions, risk lines, and alerts evaluate strictly on `barstate.isconfirmed` with `alert.freq_once_per_bar_close`.
@@ -190,5 +242,24 @@ Designed for **light-theme charts** using a high-contrast **Oceanic** palette an
 
 ### Webhook / Alert Payload Format
 Triggered strictly on `alert.freq_once_per_bar_close`:
+
 ```text
 LONG Reclaim at -1.618σ | Skew: 1.31x | CLV: 0.78 | IV: 19.4 | ER: -0.21 | Entry: 26895.25 | SL: 26871.50 | TP: 26923.75
+```
+
+---
+
+## 8. Failure Modes & Regime Limitations
+
+* **Overnight Gap Compression:** Both daily volatility estimators measure *intraday* open-to-extremum / open-to-close dispersion. After extreme overnight gaps, intraday ranges can compress or mean-revert toward the prior close rather than expanding smoothly from $O_0$.
+* **Regime-Flip Lag:** While `lookback = 126` adapts faster than `252`, sudden structural shifts from negative skew ($\gamma_{\text{skew}} > 1.2$) into positive-skew short-squeeze regimes will lag until enough new sessions enter the rolling window.
+* **Scheduled Macro Shocks (CPI, FOMC, NFP):** 1-minute IV scaling and Kaufman ER are backward-looking over recent bars; scheduled news releases can gap through multiple $\sigma$-tiers instantaneously. Pause automated or discretionary fades during Tier-1 macro announcements.
+* **Higher-Timeframe Chart Usage:** The `1m` IV scaling constant ($1 / 313.4964$) is calibrated for 1-minute to 5-minute execution charts. If running on 15m+ charts, switch **Volatility Scaler** to `Chart ATR (14)` so breach and stop buffers match the active bar duration.
+
+---
+
+## 9. License & Attribution
+
+Licensed under the **Mozilla Public License 2.0 (MPL 2.0)**. See [mozilla.org/MPL/2.0/](https://mozilla.org/MPL/2.0/) for full terms.
+
+*Original Standard Deviation grid architecture © fadizeidan; refactored and extended with Symmetric/Asymmetric Realized-Skew calibration, non-repainting HTF locks, Proximity Declutter, Vol-Scaled Breach-and-Reclaim state machine, Kaufman ER trend gating, CLV bar-quality filtering, and Oceanic Pre-Trade HUD.*
