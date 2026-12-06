@@ -2,7 +2,7 @@
 
 [![Pine Script v6](https://img.shields.io/badge/Pine%20Script-v6-0B4F6C.svg)](https://www.tradingview.com/pine-script-docs/)
 [![License: MPL 2.0](https://img.shields.io/badge/License-MPL%202.0-4A6B82.svg)](https://mozilla.org/MPL/2.0/)
-[![Repainting](https://img.shields.io/badge/Repainting-Zero%20Lookahead-012A4A.svg)](#5-data-integrity--non-repainting-guarantees)
+
 
 A non-repainting TradingView **Pine Script v6** statistical mean-reversion overlay engineered for equity index futures and perpetuals (e.g., `NQ`, `ES`, `US 100`).
 
