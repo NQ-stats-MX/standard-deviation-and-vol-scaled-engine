@@ -240,6 +240,50 @@ All state transitions evaluate strictly on confirmed bar closes (`barstate.iscon
 
 ---
 
+## 1-Minute Execution Calibration Matrix (1H Anchor — ETH 24h)
+
+This profile configures the two-indicator framework for **1-minute (`1m`) scalping** on **ETH (24h)** CME equity index futures (`NQ` / `ES`) anchored to the **1-hour (`1H`)** clock, with primary execution during **NY RTH** and secondary participation during **Globex / Asia**.
+
+### Execution Hierarchy
+* **StdDev + Vol-Scaled Reclaim Engine (`HTF = 60`):** Structural map and macro regime gate (hourly exhaustion tiers, Skew $\gamma$, IV cutoff, Kaufman ER). Standalone entry arrows disabled to prevent duplicate triggers.
+* **IVWP Hybrid (`Anchor = 1H`):** Execution trigger and intraday fair-value magnet (`|Z_IVWP| >= 1.618`, `TREND DRAG` inactive, `MCR >= 1.0` to `0.0σ`).
+
+---
+
+### NQ vs. ES Parameter Matrix (`1m` Chart, `1H` Anchor)
+
+| Indicator | Parameter | `NQ` (`NQ1!` / `MNQ1!`) | `ES` (`ES1!` / `MES1!`) | Microstructure Rationale |
+| :--- | :--- | :--- | :--- | :--- |
+| **StdDev Grid** | `Volatility Grid Mode` | `Asymmetric (Semi-RMS)` | `Asymmetric (Semi-RMS)` | Captures structural negative return skew ($\sigma_- > \sigma_+$) |
+| **StdDev Grid** | `Higher Timeframe` | `60` (`1H`) | `60` (`1H`) | Bar-0 hourly open ($O_0$) anchor lock |
+| **StdDev Grid** | `Lookback (N)` | `230` (ETH) / `20` sessions* | `230` (ETH) / `20` sessions* | 10 full ETH days pooled; *or 20 sessions per clock hour if stratified |
+| **StdDev Grid** | `Volatility Scaler` | `Implied Vol` (NY) / `ATR(14)` (Asia) | `Implied Vol` (NY) / `ATR(14)` (Asia) | IV benchmarks freeze overnight; switch to `ATR(14)` during Globex/Asia |
+| **StdDev Grid** | `IV Benchmark Ticker` | `NASDAQ:VOLI` (or `CBOE:VXN`) | `CBOE:VIX` | Matches index-specific implied variance |
+| **StdDev Grid** | `Pause fades if IV >` | `32.0` | `26.0` | Reflects VIX's structurally lower baseline vs. VOLI/VXN |
+| **StdDev Grid** | `Min breach (× σ₁ₘ)` | `0.30` | `0.20` | Filters NQ's wider stop-run wicks while catching tighter ES sweeps |
+| **StdDev Grid** | `SL buffer (× σ₁ₘ)` | `0.40` | `0.25–0.30` | Protects against NQ secondary liquidity grabs |
+| **StdDev Grid** | `erLength` / `erMaxThreshold` | `12` / `0.42` | `12` / `0.42` | 12-minute path efficiency scaled for a 60-bar hourly horizon |
+| **StdDev Grid** | `Cooldown bars per level` | `8` | `10` | Shorter anti-chop lockout for 1H rotations |
+| **IVWP Hybrid** | `AnchorMode` | `1-Hour (1H)` | `1-Hour (1H)` | Synchronized to `:00` hourly balance |
+| **IVWP Hybrid** | `userWarmup` / `driftLen` | `8–10` / `10` | `8–10` / `10` | Activates both $Z_{\text{IVWP}}$ and `TREND DRAG` by minute `:10` |
+| **IVWP Hybrid** | `lambda` ($\lambda$) | `0.992` | `0.995` | Mild decay on NQ for fast shifts; near-uniform on slower ES |
+| **IVWP Hybrid** | `Entry Mode` | `Frozen-Anchor` | `Hysteresis` (`0.30`) | NQ snaps off discrete sweeps; ES frequently stalls and rolls off extremes |
+| **IVWP Hybrid** | `minMcr` / `dragCoolBars` | `1.0` / `2` | `1.0` / `2` | Enforces $\ge 1:1$ clearance to `0.0σ` with fast post-drag recovery |
+
+---
+
+### Session-Specific Operational Rules (ETH 24h)
+
+1. **Intra-Hour Execution Window (`:10` – `:48`):**
+   Take new mean-reversion entries strictly between minute `:10` (post-warmup and `TREND DRAG` active) and minute `:48` ($\ge 12$ minutes remaining before the `:00` institutional bar close and anchor reset).
+2. **NY Open Boundary Pollution (`09:30–10:00 ET`):**
+   On ETH charts, the `09:00–10:00 ET` hourly bar mixes 30 minutes of low-variance pre-market trade (high precision weight $w_t \to 4.0\text{x}$) with the `09:30 ET` cash-open impulse (down-weighted to $w_t \to 0.10\text{x}$). Skip `1H` IVWP fades between `09:30–10:00 ET` and resume at the clean `10:00 ET` reset. Flatten/halt new fades by `15:45 ET` ahead of MOC imbalances.
+3. **Globex / Asia Volatility Adaptation (`18:00–02:00 ET`):**
+   * `NASDAQ:VOLI` and `CBOE:VIX` are stale/inactive overnight; switch `Volatility Scaler` to `Chart ATR (14)` during Asia/Globex so breach and SL buffers do not remain frozen at NY RTH width.
+   * Pooled 24h `1H` Semi-RMS inflates overnight tiers due to RTH variance mixing. Use **Clock-Hour Stratified Semi-RMS** (conditioning $\hat{\sigma}_+(h), \hat{\sigma}_-(h)$ on NY clock hour $h \in \{0, \dots, 23\}$) so Asia, London, and NY hours each scale to their own empirical liquidity regime.
+4. **Midday Lull (`11:30–13:30 ET`):**
+   Intraday variance compresses $3\text{–}5\times$ during NY lunch. If running pooled `1H` tiers, rely on IVWP's local Rogers–Satchell dispersion (`|Z_IVWP| >= 1.618`) rather than waiting for outer hourly $\sigma$-tiers.
+
 ## 4. Visual Architecture & Pre-Trade HUD
 
 Designed for **light-theme charts** using a high-contrast **Oceanic** palette and discrete horizontal `line.new` levels (no shaded band clutter):
