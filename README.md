@@ -118,6 +118,64 @@ For Gaussian returns, the asymptotic standard error of a volatility estimator sc
 
 ---
 
+## Clock-Hour Stratified Semi-RMS (`1H` ETH Mode)
+
+### Motivation: Solving 24-Hour Diurnal Variance Mixing
+On **24-hour ETH futures** (`NQ`, `ES`) running `Higher Timeframe = 60` (`1H`), consecutive hourly bars do not share a stationary volatility distribution—realized variance is strongly periodic across Asia, London, NY RTH open, NY lunch, and NY close. Pooling consecutive hourly bars into a single marginal Semi-RMS estimate ($\hat{\sigma}_\pm$) distorts every liquidity regime:
+
+| Session / Clock Hour (ET) | Pooled `1H` Semi-RMS | Clock-Hour Stratified Semi-RMS |
+| :--- | :--- | :--- |
+| **NY Morning (`10:00 ET`)** | **Too tight:** Overnight Globex hours drag dispersion down, causing routine blow-throughs of $`\pm 1.272\sigma`$ and $`\pm 1.618\sigma`$. | **Calibrated to NY Open:** Scales strictly from the last $`M`$ prior `10:00 ET` candles. |
+| **NY Lunch (`12:00 ET`)** | **Too wide:** Morning opening variance inflates tiers right as midday liquidity compresses. | **Calibrated to Midday Lull:** Scales strictly from the last $`M`$ prior `12:00 ET` candles. |
+| **Asia / Globex (`22:00 ET`)** | **Way too wide:** NY RTH variance inflates overnight tiers out of reach for range scalping. | **Calibrated to Asia:** Scales strictly from the last $`M`$ prior `22:00 ET` candles. |
+
+---
+
+### Mathematical Specification
+Enabling **Stratify 1H by Clock Hour (ETH)** replaces the pooled rolling window with **24 independent clock-hour ring buffers** indexed by New York clock hour $`h \in \lbrace 0, \dots, 23 \rbrace`$ (`America/New_York`), each storing the last $`M`$ completed sessions (default $`M = 20`$ trading days) of that exact hour.
+
+For each completed 1-hour bar $`m`$ belonging to clock hour $`h`$, define the non-negative log-excursions from the hourly open:
+
+```math
+u_{m,h} = \max\left(0, \ln\frac{H_{m,h}}{O_{m,h}}\right), \qquad d_{m,h} = \max\left(0, \ln\frac{O_{m,h}}{L_{m,h}}\right)
+```
+
+At the bar-0 open ($`O_0`$) of clock hour $`h`$, upside and downside dispersion are estimated strictly from the $`M`$ prior completed sessions of hour $`h`$:
+
+```math
+\hat{\sigma}_+(h) = \sqrt{\frac{1}{M}\sum_{m=1}^{M} u_{m,h}^2}, \qquad \hat{\sigma}_-(h) = \sqrt{\frac{1}{M}\sum_{m=1}^{M} d_{m,h}^2}, \qquad \gamma_{\text{skew}}(h) = \frac{\hat{\sigma}_-(h)}{\hat{\sigma}_+(h)}
+```
+
+Each tier $`k \in \lbrace 0.0, 0.382, 0.618, 1.272, 1.618, 2.618, 3.618 \rbrace`$ projects asymmetrically in log-normal space (or linear percentage space when `Use true log-normal scaling` is disabled):
+
+```math
+P_{\text{up}}(k, h) = O_0 \cdot \exp\left(k \hat{\sigma}_+(h)\right), \qquad P_{\text{dn}}(k, h) = O_0 \cdot \exp\left(-k \hat{\sigma}_-(h)\right)
+```
+
+---
+
+### Data Integrity & Automatic Fallbacks
+* **Zero Lookahead & Realtime Alignment:** Inside `request.security(syminfo.tickerid, '60', ..., barmerge.lookahead_off)`, each completed 60-minute bar is committed strictly once (deduplicated by `time[off]`, where `off = barstate.isrealtime ? 1 : 0`) into its own clock-hour row. The HTF call returns the full 24-element `[sigUpArr, sigDnArr]` arrays, and the chart indexes `hour(time, 'America/New_York')` locally at bar-0 so historical and live grids lock identically without a 1-hour index shift.
+* **Automatic Pooled Fallback:** The engine seamlessly falls back to the standard pooled estimator (`getDailySigmaPair`) whenever:
+  1. Fewer than $`M_{\min} = 5`$ prior sessions exist for clock hour $`h`$ during chart cold start,
+  2. A manual symbol volatility override is active, or
+  3. `Higher Timeframe` is set to any timeframe other than `'60'`.
+
+---
+
+### Configuration & HUD Reference
+
+| Location | Field / Metric | Default / Value | Behavior |
+| :--- | :--- | :--- | :--- |
+| **Settings (General)** | `Stratify 1H by Clock Hour (ETH)` | `false` | Toggles 24-bucket NY clock-hour stratification when `Higher Timeframe = 60`. |
+| **Settings (General)** | `Sessions/Hr` ($`M`$) | `20` (`5`–`60`) | Number of prior trading days stored per clock-hour ring buffer. |
+| **Pre-Trade HUD (Row 0)** | `Skew (1H-Strat)` | $`\gamma_{\text{skew}}(h)`$ (e.g., `1.24x`) | Replaces `Skew Regime` label whenever clock-hour stratification is actively driving the grid. |
+
+---
+
+### Calibration Validation Check
+To verify diurnal calibration on `NQ1!` / `ES1!` (`1m` ETH chart, `Higher Timeframe = 60`), compare the empirical touch rate of $`\pm 1.272\sigma`$ and $`\pm 1.618\sigma`$ across **Asia (`20:00–02:00 ET`)**, **London (`03:00–08:00 ET`)**, and **NY (`10:00–15:00 ET`)** over 20+ sessions. Under Clock-Hour Stratification, outer-tier touch frequencies should equalize across all three sessions rather than clustering exclusively in NY RTH.
+
 ### 2.3 Asymmetric Tier Geometry & First-Passage Touch Probabilities
 
 Anchored to the bar-0 session open $`O_0`$, the 7-tier Golden Ratio grid $`k \in \lbrace 0.0, 0.382, 0.618, 1.272, 1.618, 2.618, 3.618 \rbrace`$ projects asymmetrically:
