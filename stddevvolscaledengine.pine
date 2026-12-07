@@ -1,5 +1,5 @@
 // This Pine Script™ code is subject to the terms of the Mozilla Public License 2.0 at https://mozilla.org/MPL/2.0/
-// © fadizeidan (Refactored with Symmetric/Asymmetric Skew 7-Tier Grid, Proximity Filter, Vol-Scaled Reclaim Engine, CLV Filter & Pre-Trade HUD)
+// © fadizeidan (Refactored with Symmetric/Asymmetric Skew 7-Tier Grid, 1H Clock-Hour Stratification, Proximity Filter, Vol-Scaled Reclaim Engine, CLV Filter & Pre-Trade HUD)
 
 //@version=6
 indicator('Standard Deviation + Vol-Scaled Reclaim Engine', overlay = true, max_lines_count = 500, max_labels_count = 500, max_bars_back = 5000)
@@ -15,6 +15,8 @@ enum GridMode
 type Settings
     GridMode    gridMode
     string      htf
+    bool        useClockStrat
+    int         stratSessions
     bool        mirror
     int         max
     int         lookback
@@ -128,18 +130,22 @@ var EntrySettings entryCfg  = EntrySettings.new()
 var FibLevels     fiblevels = FibLevels.new()
 
 // General, Skew Mode & Proximity Inputs
-GridMode _gridMode    = input.enum(GridMode.asymExc, 'Volatility Grid Mode', group = settings_general)
-settings.gridMode    := _gridMode
-settings.htf         := input.timeframe('D', 'Higher Timeframe', group = settings_general)
-settings.max         := input.int(1, 'Show levels for last X sessions', group = settings_general, minval = 1, maxval = 20)
-int _lookback         = input.int(126, 'Lookback periods (126 = 6M, 252 = 1Y)', group = settings_general, minval = 10, maxval = 5000)
-settings.lookback    := _lookback
-settings.mirror      := input.bool(true, 'Mirror levels on both sides', group = settings_general)
-bool _useLog          = input.bool(true, 'Use true log-normal scaling', group = settings_general)
-fiblevels.useLog     := _useLog
-bool _useProximity    = input.bool(true, 'Declutter: Proximity Filter', group = settings_general, inline = 'prox')
+GridMode _gridMode     = input.enum(GridMode.asymExc, 'Volatility Grid Mode', group = settings_general)
+settings.gridMode     := _gridMode
+settings.htf          := input.timeframe('D', 'Higher Timeframe', group = settings_general)
+bool _useClockStrat    = input.bool(false, 'Stratify 1H by Clock Hour (ETH)', group = settings_general, inline = 'strat', tooltip = 'Conditions Semi-RMS strictly on each NY clock hour (00:00–23:00) when Higher Timeframe = 60. Eliminates Globex/NY variance mixing.')
+settings.useClockStrat := _useClockStrat
+int _stratSessions     = input.int(20, 'Sessions/Hr', minval = 5, maxval = 60, group = settings_general, inline = 'strat', active = _useClockStrat)
+settings.stratSessions := _stratSessions
+settings.max          := input.int(1, 'Show levels for last X sessions', group = settings_general, minval = 1, maxval = 20)
+int _lookback          = input.int(126, 'Lookback periods (126 = 6M, 252 = 1Y)', group = settings_general, minval = 10, maxval = 5000)
+settings.lookback     := _lookback
+settings.mirror       := input.bool(true, 'Mirror levels on both sides', group = settings_general)
+bool _useLog           = input.bool(true, 'Use true log-normal scaling', group = settings_general)
+fiblevels.useLog      := _useLog
+bool _useProximity     = input.bool(true, 'Declutter: Proximity Filter', group = settings_general, inline = 'prox')
 settings.useProximity := _useProximity
-settings.proxCount   := input.int(2, 'Levels above/below price', minval = 1, maxval = 7, group = settings_general, inline = 'prox', active = _useProximity)
+settings.proxCount    := input.int(2, 'Levels above/below price', minval = 1, maxval = 7, group = settings_general, inline = 'prox', active = _useProximity)
 
 // Vol-Scaled Entry, CLV Quality & Trend Gate Inputs
 entryCfg.enableEntries    := input.bool(true, 'Enable Breach & Reclaim Signals', group = settings_entry)
@@ -223,7 +229,7 @@ settings.override3      := input.string('', 'Override Symbol', group = settings_
 settings.overridevalue3 := input.float(0, 'StDev (decimal)', group = settings_override, inline = 'o3')
 
 // =============================================================================
-// 3. STANDARD DEVIATION GRID METHODS (SYMMETRIC & ASYMMETRIC SKEW)
+// 3. STANDARD DEVIATION GRID METHODS (POOLED & CLOCK-HOUR STRATIFIED)
 // =============================================================================
 color color_transparent = #00000000
 var array<Daily> daily  = array.new<Daily>()
@@ -320,7 +326,7 @@ method drawFibs(Daily this, int idx) =>
                 f.lbl.set_text('')
     this
 
-// Non-repainting daily volatility estimator (Symmetric or Asymmetric Skew)
+// Non-repainting pooled volatility estimator (Symmetric or Asymmetric Skew)
 getDailySigmaPair(GridMode mode, int lb, bool useLog) =>
     string tkr = str.lower(syminfo.ticker)
     float ovr = switch tkr
@@ -352,7 +358,49 @@ getDailySigmaPair(GridMode mode, int lb, bool useLog) =>
     float sDn = ovr > 0.0 ? ovr : mode == GridMode.asymExc ? rmsDn : mode == GridMode.asymRet ? retDn : symStd
 
     int off = barstate.isrealtime ? 1 : 0
-    [sUp[off], sDn[off]]
+    [sUp[off], sDn[off], ovr > 0.0]
+
+// Non-repainting Clock-Hour Stratified Semi-RMS (24 NY clock-hour buckets, zero lookahead)
+getClockHourTables(int maxSessions, int minSessions, bool useLog) =>
+    var matrix<float> uMat   = matrix.new<float>(24, maxSessions, na)
+    var matrix<float> dMat   = matrix.new<float>(24, maxSessions, na)
+    var array<int>    hPtr   = array.new<int>(24, 0)
+    var array<int>    hCnt   = array.new<int>(24, 0)
+    var array<float>  sigUpA = array.new<float>(24, na)
+    var array<float>  sigDnA = array.new<float>(24, na)
+    var int           lastCommittedTime = na
+
+    // On historical bars commit [0]; on realtime bars commit strictly completed [1]
+    int off = barstate.isrealtime ? 1 : 0
+    int srcTime = time[off]
+    float oSrc  = open[off]
+    float hSrc  = high[off]
+    float lSrc  = low[off]
+
+    if not na(srcTime) and (na(lastCommittedTime) or srcTime != lastCommittedTime) and not na(oSrc) and oSrc > 0.0
+        int hIdx   = hour(srcTime, 'America/New_York')
+        float uVal = useLog ? math.max(0.0, math.log(hSrc / oSrc)) : math.max(0.0, (hSrc - oSrc) / oSrc)
+        float dVal = useLog ? math.max(0.0, math.log(oSrc / lSrc)) : math.max(0.0, (oSrc - lSrc) / oSrc)
+
+        int ptr = hPtr.get(hIdx)
+        uMat.set(hIdx, ptr, uVal * uVal)
+        dMat.set(hIdx, ptr, dVal * dVal)
+        hPtr.set(hIdx, (ptr + 1) % maxSessions)
+        int newCnt = math.min(maxSessions, hCnt.get(hIdx) + 1)
+        hCnt.set(hIdx, newCnt)
+
+        if newCnt >= minSessions
+            float sumU2 = 0.0
+            float sumD2 = 0.0
+            for j = 0 to newCnt - 1
+                sumU2 += nz(uMat.get(hIdx, j), 0.0)
+                sumD2 += nz(dMat.get(hIdx, j), 0.0)
+            sigUpA.set(hIdx, math.sqrt(sumU2 / newCnt))
+            sigDnA.set(hIdx, math.sqrt(sumD2 / newCnt))
+
+        lastCommittedTime := srcTime
+
+    [sigUpA, sigDnA]
 
 method delete(array<fib> this) =>
     for f in this
@@ -382,13 +430,30 @@ method update(array<Daily> this, int _time) =>
 // =============================================================================
 // 4. VOLATILITY SCALER, CLV FILTER, EFFICIENCY GATE & BREACH-RECLAIM ENGINE
 // =============================================================================
-[sigUp, sigDn] = request.security(
+[poolSigUp, poolSigDn, hasOverride] = request.security(
     syminfo.tickerid,
     settings.htf,
     getDailySigmaPair(_gridMode, _lookback, _useLog),
     barmerge.gaps_off,
     barmerge.lookahead_off
 )
+
+[stratUpArr, stratDnArr] = request.security(
+    syminfo.tickerid,
+    '60',
+    getClockHourTables(_stratSessions, 5, _useLog),
+    barmerge.gaps_off,
+    barmerge.lookahead_off
+)
+
+bool  isStratMode = settings.useClockStrat and settings.htf == '60' and not hasOverride
+int   curNyHour   = hour(time, 'America/New_York')
+float stratUpVal  = isStratMode and not na(stratUpArr) and stratUpArr.size() == 24 ? stratUpArr.get(curNyHour) : na
+float stratDnVal  = isStratMode and not na(stratDnArr) and stratDnArr.size() == 24 ? stratDnArr.get(curNyHour) : na
+bool  usingStrat  = isStratMode and not na(stratUpVal) and not na(stratDnVal) and stratUpVal > 1e-6 and stratDnVal > 1e-6
+
+float sigUp = usingStrat ? stratUpVal : poolSigUp
+float sigDn = usingStrat ? stratDnVal : poolSigDn
 
 float ivRaw    = request.security(entryCfg.ivSymbol, timeframe.period, close[1], barmerge.gaps_off, barmerge.lookahead_off, ignore_invalid_symbol = true)
 float chartAtr = ta.atr(14)
@@ -571,12 +636,13 @@ var table hud = table.new(_hudPos, 3, 4, bgcolor = HUD_BG, border_color = HUD_BO
 if barstate.islast and _showHud
     // Row 0: Grid Mode & Skew Regime
     float  skewRatio = validSig ? (sigDn / sigUp) : na
-    bool   isSymMode = _gridMode == GridMode.sym
+    bool   isSymMode = _gridMode == GridMode.sym and not usingStrat
+    string skewTitle = usingStrat ? 'Skew (1H-Strat)' : 'Skew Regime'
     string skewVal   = not validSig ? 'na' : isSymMode ? str.tostring(sigUp * 100.0, '#.##') + '%' : str.tostring(skewRatio, '#.##') + 'x'
     string skewBadge = not validSig ? 'WARMUP' : isSymMode ? 'SYMMETRIC' : skewRatio > 1.05 ? 'NEG SKEW' : skewRatio < 0.95 ? 'POS SKEW' : 'BALANCED'
     color  skewCol   = not validSig ? HUD_MUTED : isSymMode ? HUD_SLATE : skewRatio > 1.05 ? HUD_CRIM : skewRatio < 0.95 ? HUD_TEAL : HUD_SLATE
 
-    table.cell(hud, 0, 0, 'Skew Regime', text_color = HUD_TEXT, text_size = size.small, text_halign = text.align_left)
+    table.cell(hud, 0, 0, skewTitle, text_color = HUD_TEXT, text_size = size.small, text_halign = text.align_left)
     table.cell(hud, 1, 0, skewVal, text_color = skewCol, text_size = size.small, text_halign = text.align_right)
     table.cell(hud, 2, 0, skewBadge, text_color = color.white, bgcolor = skewCol, text_size = size.small, text_halign = text.align_center)
 
@@ -599,7 +665,7 @@ if barstate.islast and _showHud
     table.cell(hud, 1, 2, ivVal, text_color = ivCol, text_size = size.small, text_halign = text.align_right)
     table.cell(hud, 2, 2, ivBadge, text_color = color.white, bgcolor = ivCol, text_size = size.small, text_halign = text.align_center)
 
-    // Row 3: Live Sigma Excursion from Daily Open Anchor
+    // Row 3: Live Sigma Excursion from Session Open Anchor
     float liveSig = na
     if daily.size() > 0
         Daily dNow = daily.first()
